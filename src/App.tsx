@@ -66,6 +66,174 @@ import { EXAMPLE_SUBTITLES } from "./utils/exampleSubtitles";
 import { VideoPlayerStudio } from "./components/VideoPlayerStudio";
 import { isVideoFile, extractSubtitlesFromMKV, extractAudioFromVideoFile, ExtractedTrack } from "./utils/videoSubtitleExtractor";
 
+async function parseApiResponseSafe(response: Response): Promise<{ isJson: boolean; data: any; text: string }> {
+  const text = await response.text();
+  const trimmed = text.trim();
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("application/json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const data = JSON.parse(text);
+      return { isJson: true, data, text };
+    } catch {
+      return { isJson: false, data: null, text };
+    }
+  }
+  return { isJson: false, data: null, text };
+}
+
+function detectSourceLangClient(text: string): string {
+  if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN";
+  if (/[\uac00-\ud7af]/.test(text)) return "ko";
+  if (/[\u3040-\u30ff]/.test(text)) return "ja";
+  if (/[\u0e00-\u0e7f]/.test(text)) return "th";
+  return "en";
+}
+
+function postProcessDirectKhmer(rawTranslated: string, originalText: string): string {
+  let cleaned = cleanForeignAndAnomalousScripts(rawTranslated || originalText, originalText);
+  cleaned = cleanEllipses(cleaned);
+  // Discourse & crocodile normalization consistent with server post-processing
+  const trimmedSource = (originalText || "").trim();
+  if (/^(那好吧|那好)[.!?，,\s]*$/.test(trimmedSource)) {
+    if (!cleaned || /^(នោះល្អហើយ|នោះល្អ|那好吧|那好|អញ្ចឹង|ល្អហើយ)$/.test(cleaned.trim()) || cleaned.includes("នោះ")) {
+      cleaned = "អញ្ចឹងល្អហើយ";
+    }
+  } else if (/^所以[.!?，,\s]*$/.test(trimmedSource) || /^so[.!?,\s]*$/i.test(trimmedSource)) {
+    if (!cleaned || /^(ពីព្រោះ|ហេតុនេះ|所以|so)$/i.test(cleaned.trim())) {
+      cleaned = "ដូច្នេះ";
+    }
+  } else if (/^所以呢[?？\s]*$/.test(trimmedSource)) {
+    cleaned = "អញ្ចឹង?";
+  }
+  if (/鳄鱼|鱷魚/i.test(originalText)) {
+    cleaned = cleaned.replace(/ត្រីក្រពើ/g, "ក្រពេី").replace(/ក្រពើ/g, "ក្រពេី");
+  }
+  return cleaned;
+}
+
+function formatNonJsonServerError(response: Response | null, bodyText: string): string {
+  const lower = (bodyText || "").toLowerCase();
+  if (lower.includes("auth_flow_test_cookie_name") || lower.includes("verifycansetcookies")) {
+    return "Session authentication needs a quick refresh. Please reload the page (or use Auto-Hybrid / Free Unlimited Engine) and resume.";
+  }
+  if (lower.includes("starting server") || lower.includes("warmup")) {
+    return "The translation server is starting up. Retrying automatically...";
+  }
+  const statusInfo = response ? `${response.status}${response.statusText ? " " + response.statusText : ""}` : "network";
+  return `Translation service temporarily returned an unexpected HTML page (${statusInfo}).`;
+}
+
+async function translateSingleDirectBrowser(text: string): Promise<string> {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return "";
+
+  if (/^所以[.!?，,\s]*$/.test(trimmed) || /^\s*so[.!?,\s]*$/i.test(trimmed)) return "ដូច្នេះ";
+  if (/^所以呢[?？\s]*$/.test(trimmed)) return "អញ្ចឹង?";
+  if (/^(那好吧|那好)[.!?，,\s]*$/.test(trimmed)) return "អញ្ចឹងល្អហើយ";
+  if (/^(鳄鱼|鱷魚)[.!?，,\s]*$/.test(trimmed)) return "ក្រពេី";
+
+  // Attempt 1: Google Translate CORS-friendly endpoints from user's browser
+  for (const client of ["gtx", "dict-chrome-ex", "tw-ob"]) {
+    try {
+      const gUrl = `https://translate.googleapis.com/translate_a/single?client=${client}&sl=auto&tl=km&dt=t&q=${encodeURIComponent(trimmed)}`;
+      const gResp = await fetch(gUrl);
+      if (gResp.ok) {
+        const gData = await gResp.json();
+        if (Array.isArray(gData) && Array.isArray(gData[0])) {
+          const joined = gData[0].map((p: any) => p?.[0] || "").join("").trim();
+          if (joined && (joined !== trimmed || !/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(trimmed))) {
+            return postProcessDirectKhmer(joined, trimmed);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // Attempt 2: MyMemory CORS-friendly API
+  try {
+    const srcLang = detectSourceLangClient(trimmed);
+    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=${encodeURIComponent(srcLang)}|km`;
+    const mmResp = await fetch(mmUrl);
+    if (mmResp.ok) {
+      const mmData = await mmResp.json();
+      const translated = mmData?.responseData?.translatedText;
+      if (
+        mmData?.responseStatus === 200 &&
+        typeof translated === "string" &&
+        translated.trim() &&
+        !translated.includes("MYMEMORY WARNING") &&
+        (translated.trim() !== trimmed || !/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(trimmed))
+      ) {
+        return postProcessDirectKhmer(translated.trim(), trimmed);
+      }
+    }
+  } catch {}
+
+  // Keep pure punctuation/digits lines intact instead of failing the batch
+  if (!/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(trimmed)) {
+    return postProcessDirectKhmer(trimmed, trimmed);
+  }
+
+  return "";
+}
+
+async function translateBatchDirectBrowser(
+  batchBlocks: Array<{ index: number; text: string }>
+): Promise<Array<{ index: number; translatedText: string }>> {
+  if (!batchBlocks || batchBlocks.length === 0) return [];
+  const results: Array<{ index: number; translatedText: string }> = [];
+  const CHUNK_SIZE = 10;
+
+  for (let i = 0; i < batchBlocks.length; i += CHUNK_SIZE) {
+    const chunk = batchBlocks.slice(i, i + CHUNK_SIZE);
+    const chunkTexts = chunk.map((b) => (b.text || "").replace(/\r?\n/g, " ").trim());
+    let translatedLines: string[] | null = null;
+
+    for (const client of ["gtx", "dict-chrome-ex"]) {
+      try {
+        const combined = chunkTexts.join("\n");
+        const gUrl = `https://translate.googleapis.com/translate_a/single?client=${client}&sl=auto&tl=km&dt=t&q=${encodeURIComponent(combined)}`;
+        const gResp = await fetch(gUrl);
+        if (gResp.ok) {
+          const gData = await gResp.json();
+          if (Array.isArray(gData) && Array.isArray(gData[0])) {
+            const full = gData[0].map((p: any) => p?.[0] || "").join("");
+            const parts = full.split("\n");
+            if (parts.length === chunk.length && parts.some((p: string, idx: number) => p.trim() !== chunkTexts[idx])) {
+              translatedLines = parts;
+              break;
+            }
+          }
+        }
+      } catch {}
+    }
+
+    if (!translatedLines || translatedLines.length !== chunk.length) {
+      // Process in small concurrency groups of 3 to avoid browser-side 429 burst limits
+      translatedLines = [];
+      for (let k = 0; k < chunkTexts.length; k += 3) {
+        const sub = chunkTexts.slice(k, k + 3);
+        const subResults = await Promise.all(sub.map((txt) => translateSingleDirectBrowser(txt)));
+        translatedLines.push(...subResults);
+        if (k + 3 < chunkTexts.length) {
+          await new Promise((r) => setTimeout(r, 60));
+        }
+      }
+    }
+
+    for (let j = 0; j < chunk.length; j++) {
+      const origText = chunk[j].text || "";
+      const raw = translatedLines[j] || "";
+      const finalTxt = raw ? postProcessDirectKhmer(raw, origText) : "";
+      if (finalTxt) {
+        results.push({ index: Number(chunk[j].index), translatedText: finalTxt });
+      }
+    }
+  }
+
+  return results;
+}
+
 export default function App() {
   // Client-side custom Gemini API Keys state (Multiple slots for round-robin rotation)
   const [apiKeys, setApiKeys] = useState<string[]>(() => {
@@ -198,22 +366,38 @@ export default function App() {
       const stored = localStorage.getItem("TRANSLATION_CONFIG");
       if (stored) {
         const parsed = JSON.parse(stored);
-        const resolvedModel = parsed.model || "gemini-3.1-flash-lite";
+        let resolvedModel = parsed.model || "gemini-3.1-flash-lite";
+        if (resolvedModel === "gemini-3.8-flash") {
+          resolvedModel = "gemini-4-hydrogen";
+        }
+        let resolvedBatchSize = parsed.batchSize || 120;
+        let resolvedDelayMode = parsed.delayMode || "auto";
+        if (!localStorage.getItem("CHHUN_KPC_QUOTA_V3_MIGRATED")) {
+          if (resolvedBatchSize <= 90) resolvedBatchSize = 120;
+          if (resolvedDelayMode === "fast") resolvedDelayMode = "auto";
+          try {
+            localStorage.setItem("CHHUN_KPC_QUOTA_V3_MIGRATED", "1");
+          } catch (_) {}
+        }
+        resolvedBatchSize = Math.min(180, Math.max(20, resolvedBatchSize));
         return {
           khmerStyle: "colloquial",
-          batchSize: 35,
-          delayMode: "fast",
           customDelay: 200,
           engineMode: "auto_hybrid",
           ...parsed,
+          batchSize: resolvedBatchSize,
+          delayMode: resolvedDelayMode,
           model: resolvedModel
         };
       }
     } catch {}
+    try {
+      localStorage.setItem("CHHUN_KPC_QUOTA_V3_MIGRATED", "1");
+    } catch (_) {}
     return {
       khmerStyle: "colloquial",
-      batchSize: 35,
-      delayMode: "fast",
+      batchSize: 120,
+      delayMode: "auto",
       customDelay: 200,
       model: "gemini-3.1-flash-lite",
       engineMode: "auto_hybrid"
@@ -695,7 +879,8 @@ export default function App() {
       const activeKey = apiKeys.find((k) => k.trim() !== "");
       const response = await fetch("/api/transcribe-video", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
         body: JSON.stringify({
           base64Audio: base64Wav,
           mimeType: "audio/wav",
@@ -703,12 +888,16 @@ export default function App() {
         })
       });
 
+      const parsedTranscribe = await parseApiResponseSafe(response);
+      if (!parsedTranscribe.isJson) {
+        throw new Error(formatNonJsonServerError(response, parsedTranscribe.text));
+      }
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
+        const errData = parsedTranscribe.data || {};
         throw new Error(errData.error || `Transcription failed with status ${response.status}`);
       }
 
-      const data = await response.json();
+      const data = parsedTranscribe.data;
       if (!data.srt || data.srt.trim().length === 0) {
         throw new Error("No speech dialogue detected or model returned empty transcript.");
       }
@@ -791,7 +980,9 @@ export default function App() {
     setIsTranslating(true);
     isTranslatingRef.current = true;
 
-    const batchSize = config.batchSize;
+    const configuredBatchSize = Math.min(180, Math.max(20, config.batchSize || 120));
+    let activeBatchSize = configuredBatchSize;
+    let consecutiveCleanBatches = 0;
     let batchCounter = 0;
 
     // Track exhausted slot indices locally during this run to avoid state updates delay
@@ -812,12 +1003,47 @@ export default function App() {
     });
 
     let consecutiveBatchFailures = 0;
+    // Reuse identical already-translated phrases (4+ chars) to avoid spending quota on repeated lines
+    const sessionPhraseCache = new Map<string, string>();
+    currentBlocks.forEach((b) => {
+      if (
+        b.status === "done" &&
+        b.translatedText &&
+        b.text.trim().length >= 4 &&
+        !/[\u4e00-\u9fff]/.test(b.translatedText) &&
+        detectTranslationIssues(b.translatedText, b.text).length === 0
+      ) {
+        sessionPhraseCache.set(b.text.trim(), b.translatedText);
+      }
+    });
 
     while (isTranslatingRef.current) {
       // Find items that need translation (either pending or failed)
-      const pendingBlocks = currentBlocks.filter(
+      let pendingBlocks = currentBlocks.filter(
         (b) => (b.status === "pending" || b.status === "failed") && !failedIndexesThisRun.has(b.index)
       );
+
+      // Instantly resolve any exact repeated phrases already cached in this session (0 API calls)
+      if (pendingBlocks.length > 0 && sessionPhraseCache.size > 0) {
+        const cacheHits = new Map<number, string>();
+        pendingBlocks.forEach((b) => {
+          const key = b.text.trim();
+          if (key.length >= 4 && !b.translatedText && sessionPhraseCache.has(key)) {
+            cacheHits.set(b.index, sessionPhraseCache.get(key)!);
+          }
+        });
+        if (cacheHits.size > 0) {
+          currentBlocks = currentBlocks.map((b) =>
+            cacheHits.has(b.index)
+              ? { ...b, status: "done", translatedText: cacheHits.get(b.index)!, error: undefined }
+              : b
+          );
+          setBlocks(currentBlocks);
+          pendingBlocks = currentBlocks.filter(
+            (b) => (b.status === "pending" || b.status === "failed") && !failedIndexesThisRun.has(b.index)
+          );
+        }
+      }
 
       if (pendingBlocks.length === 0) {
         // Translation complete!
@@ -826,8 +1052,8 @@ export default function App() {
         break;
       }
 
-      // Slice the next batch
-      const currentBatch = pendingBlocks.slice(0, batchSize);
+      // Slice the next batch (adapts automatically if a large batch hits a timeout)
+      const currentBatch = pendingBlocks.slice(0, activeBatchSize);
       const batchIndexes = currentBatch.map((b) => b.index);
 
       // Mark current batch as 'translating' (and clear any previous batch-level errors)
@@ -873,78 +1099,107 @@ export default function App() {
           setActiveSlotIndex(null);
         }
 
-        try {
-          const response = await fetch("/api/translate-batch", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              blocks: currentBatch.map((b) => {
-                const fullIdx = currentBlocks.findIndex((cb) => cb.index === b.index);
-                const prevContext = fullIdx > 0 
-                  ? currentBlocks.slice(Math.max(0, fullIdx - 2), fullIdx).map((cb) => cb.text).join(" / ") 
-                  : "";
-                const nextContext = fullIdx >= 0 && fullIdx < currentBlocks.length - 1 
-                  ? currentBlocks.slice(fullIdx + 1, Math.min(currentBlocks.length, fullIdx + 3)).map((cb) => cb.text).join(" / ") 
-                  : "";
-                const issues = detectTranslationIssues(b.translatedText, b.text);
-                return {
-                  index: b.index,
-                  text: b.text,
-                  timecode: b.timecode,
-                  prevContext,
-                  nextContext,
-                  currentTranslation: b.translatedText,
-                  issues: issues
-                };
-              }),
-              isRepair: currentBatch.some((b) => b.status === "failed" || (!!b.translatedText && detectTranslationIssues(b.translatedText, b.text).length > 0)),
-              khmerStyle: config.khmerStyle,
-              apiKey: currentKeyToUse,
-              model: config.model,
-              engineMode: config.engineMode || "auto_hybrid",
-            }),
-          });
+        const effectiveBatch = currentBatch.slice(0, Math.min(currentBatch.length, activeBatchSize));
+        const effectiveBatchIndexes = effectiveBatch.map((b) => b.index);
 
-          let data: any = {};
-          const contentType = response.headers.get("content-type");
-          if (contentType && contentType.includes("application/json")) {
-            data = await response.json();
-          } else {
-            const text = await response.text();
-            throw new Error(`Server returned non-JSON response (${response.status} ${response.statusText}): ${text.substring(0, 100)}`);
+        try {
+          let primaryResponse: Response | null = null;
+          let parsed: { isJson: boolean; data: any; text: string } = { isJson: false, data: null, text: "" };
+          let fetchError: any = null;
+
+          try {
+            primaryResponse = await fetch("/api/translate-batch", {
+              method: "POST",
+              credentials: "include",
+              headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+              },
+              body: JSON.stringify({
+                blocks: effectiveBatch.map((b) => {
+                  const fullIdx = currentBlocks.findIndex((cb) => cb.index === b.index);
+                  const prevContext = fullIdx > 0 
+                    ? currentBlocks.slice(Math.max(0, fullIdx - 1), fullIdx).map((cb) => cb.text).join(" / ") 
+                    : "";
+                  const nextContext = fullIdx >= 0 && fullIdx < currentBlocks.length - 1 
+                    ? currentBlocks.slice(fullIdx + 1, Math.min(currentBlocks.length, fullIdx + 2)).map((cb) => cb.text).join(" / ") 
+                    : "";
+                  const issues = detectTranslationIssues(b.translatedText, b.text);
+                  return {
+                    index: b.index,
+                    text: b.text,
+                    timecode: b.timecode,
+                    prevContext,
+                    nextContext,
+                    currentTranslation: b.translatedText,
+                    issues: issues
+                  };
+                }),
+                isRepair: effectiveBatch.some((b) => b.status === "failed" || (!!b.translatedText && detectTranslationIssues(b.translatedText, b.text).length > 0)),
+                khmerStyle: config.khmerStyle,
+                apiKey: currentKeyToUse,
+                model: config.model,
+                engineMode: config.engineMode || "auto_hybrid",
+              }),
+            });
+            parsed = await parseApiResponseSafe(primaryResponse);
+          } catch (netErr: any) {
+            fetchError = netErr;
           }
 
-          if (!response.ok) {
-            // Client-side emergency failover to Free Unlimited Engine
+          let data: any = parsed.isJson ? (parsed.data || {}) : {};
+
+          if (fetchError || !primaryResponse || !parsed.isJson || !primaryResponse.ok || !Array.isArray(data.translations)) {
+            // Client-side emergency failover to Free Unlimited Engine & Direct Browser Engine
             if (config.engineMode !== "gemini_only") {
-              try {
-                console.warn("[Client Auto-Failover] Primary translation returned error, falling back to /api/translate-unlimited-free...");
-                const freeResp = await fetch("/api/translate-unlimited-free", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    blocks: currentBatch.map((b) => ({ index: b.index, text: b.text, timecode: b.timecode })),
-                    khmerStyle: config.khmerStyle,
-                  }),
-                });
-                if (freeResp.ok) {
-                  const freeData = await freeResp.json();
-                  if (Array.isArray(freeData.translations) && freeData.translations.length > 0) {
-                    data = freeData;
+              if (parsed.isJson || (primaryResponse && primaryResponse.status !== 200)) {
+                try {
+                  console.warn("[Client Auto-Failover] Primary translation returned non-JSON or error, falling back to /api/translate-unlimited-free...");
+                  const freeResp = await fetch("/api/translate-unlimited-free", {
+                    method: "POST",
+                    credentials: "include",
+                    headers: { "Content-Type": "application/json", "Accept": "application/json" },
+                    body: JSON.stringify({
+                      blocks: effectiveBatch.map((b) => ({ index: b.index, text: b.text, timecode: b.timecode })),
+                      khmerStyle: config.khmerStyle,
+                    }),
+                  });
+                  const freeParsed = await parseApiResponseSafe(freeResp);
+                  if (freeResp.ok && freeParsed.isJson && Array.isArray(freeParsed.data?.translations) && freeParsed.data.translations.length > 0) {
+                    data = freeParsed.data;
                     data.usedFallbackEngine = true;
                     data.notice = "⚡ Translated seamlessly using the Free Unlimited Engine!";
                   }
-                }
-              } catch (_) {}
+                } catch (_) {}
+              }
+
+              // Second-tier browser-direct failover if backend returned HTML/SPA fallback or failed
+              if (!Array.isArray(data.translations) || data.translations.length === 0) {
+                try {
+                  console.warn("[Client Auto-Failover] Trying direct browser translation fallback...");
+                  const directTranslations = await translateBatchDirectBrowser(
+                    effectiveBatch.map((b) => ({ index: b.index, text: b.text }))
+                  );
+                  if (directTranslations.length > 0) {
+                    data = {
+                      translations: directTranslations,
+                      usedFallbackEngine: true,
+                      notice: "⚡ Translated seamlessly via direct Free Engine failover!"
+                    };
+                  }
+                } catch (_) {}
+              }
             }
 
-            if (!data.translations) {
+            if (!Array.isArray(data.translations) || data.translations.length === 0) {
+              if (fetchError) throw fetchError;
+              if (!parsed.isJson && primaryResponse) {
+                throw new Error(formatNonJsonServerError(primaryResponse, parsed.text));
+              }
               if (data.isKeyMissing) {
                 setIsKeyMissing(true);
               }
-              const err = new Error(data.error || `Server failed to translate batch with status ${response.status}.`);
+              const err = new Error(data.error || `Server failed to translate batch with status ${primaryResponse?.status || 500}.`);
               (err as any).data = data;
               throw err;
             }
@@ -958,16 +1213,47 @@ export default function App() {
             }
           });
 
-          // Update blocks in reference array
+          // If Free Unlimited Engine returned any untranslated Hanzi lines (e.g. server 429), finish them directly in-browser (0 Gemini quota)
+          if (data.usedEngine === "unlimited_free" && config.engineMode !== "gemini_only") {
+            const untranslatedForBrowser = effectiveBatch.filter((b) => {
+              const mapped = (translationMap.get(b.index) || "").trim();
+              const hasHanzi = /[\u4e00-\u9fff]/.test(b.text);
+              return hasHanzi && (!mapped || mapped === b.text.trim() || /[\u4e00-\u9fff]/.test(mapped));
+            });
+            if (untranslatedForBrowser.length > 0) {
+              try {
+                const browserFixed = await translateBatchDirectBrowser(
+                  untranslatedForBrowser.map((b) => ({ index: b.index, text: b.text }))
+                );
+                browserFixed.forEach((bf) => {
+                  if (bf.translatedText) {
+                    translationMap.set(Number(bf.index), bf.translatedText);
+                  }
+                });
+              } catch (_) {}
+            }
+          }
+
+          // Update blocks in reference array & populate phrase cache
           currentBlocks = currentBlocks.map((b) => {
-            if (batchIndexes.includes(b.index)) {
+            if (effectiveBatchIndexes.includes(b.index)) {
               const mappedText = translationMap.get(b.index);
               if (mappedText !== undefined) {
+                if (
+                  b.text.trim().length >= 4 &&
+                  mappedText.trim() &&
+                  !/[\u4e00-\u9fff]/.test(mappedText) &&
+                  detectTranslationIssues(mappedText, b.text).length === 0
+                ) {
+                  sessionPhraseCache.set(b.text.trim(), mappedText);
+                }
                 return { ...b, status: "done", translatedText: mappedText, error: undefined };
               } else {
                 failedIndexesThisRun.add(b.index);
                 return { ...b, status: "failed", error: "Translation missing in response." };
               }
+            } else if (batchIndexes.includes(b.index)) {
+              return { ...b, status: "pending", error: undefined };
             }
             return b;
           });
@@ -975,6 +1261,11 @@ export default function App() {
           setBlocks(currentBlocks);
           success = true;
           consecutiveBatchFailures = 0;
+          consecutiveCleanBatches++;
+          if (consecutiveCleanBatches >= 2 && activeBatchSize < configuredBatchSize) {
+            activeBatchSize = Math.min(configuredBatchSize, activeBatchSize + 30);
+            consecutiveCleanBatches = 0;
+          }
           setErrorMessage(""); // clear previous warning messages
 
           if (data.usedFallbackEngine || data.notice) {
@@ -1032,6 +1323,8 @@ export default function App() {
                               errorMsg.includes("500") ||
                               errorMsg.toLowerCase().includes("non-json response") ||
                               errorMsg.toLowerCase().includes("doctype") ||
+                              errorMsg.toLowerCase().includes("starting up") ||
+                              errorMsg.toLowerCase().includes("unexpected html") ||
                               errorMsg.toLowerCase().includes("failed to fetch") ||
                               errorMsg.toLowerCase().includes("networkerror") ||
                               errorMsg.toLowerCase().includes("fetch failed") ||
@@ -1069,6 +1362,13 @@ export default function App() {
           const shouldRetry = (isRateLimit || isTransient) && attempt < currentMaxAttempts && isTranslatingRef.current;
 
           if (shouldRetry) {
+            if (
+              (isDeadline || errorMsg.toLowerCase().includes("starting up") || errorMsg.toLowerCase().includes("unexpected html")) &&
+              activeBatchSize > 70
+            ) {
+              activeBatchSize = Math.max(60, Math.floor(activeBatchSize / 2));
+              consecutiveCleanBatches = 0;
+            }
             // Find if there are other keys we can rotate to immediately
             const remainingReadyKeys = availableKeys.filter(
               (k) => !exhaustedSlotIndices.has(k.originalIndex) && k.originalIndex !== currentSlotIndex
@@ -1102,13 +1402,15 @@ export default function App() {
               break;
             }
 
-            // Quick countdown capped to 2-3 seconds to refresh the API quickly
-            let delaySec = isTransient ? 2 : 2;
+            // Wait appropriately for RPM cooldown (respect retry-after up to 15s) or transient recovery
+            let delaySec = isRateLimit ? 5 : 2;
             const delayMatch = errorMsg.match(/retry in ([\d\.]+)s/i);
             if (delayMatch && delayMatch[1]) {
               const parsedSec = parseFloat(delayMatch[1]);
               if (!isNaN(parsedSec)) {
-                delaySec = Math.min(3, Math.max(1, Math.round(parsedSec)));
+                delaySec = isRateLimit
+                  ? Math.min(15, Math.max(3, Math.ceil(parsedSec)))
+                  : Math.min(4, Math.max(1, Math.round(parsedSec)));
               }
             }
             
@@ -1180,13 +1482,15 @@ export default function App() {
         }
       }
 
-      // Fast, lightweight throttling delay so translation proceeds rapidly
-      let currentDelay = 200; // default turbo fast
+      // Smart throttling delay: turbo for Unlimited Free, RPM-safe auto pacing for Gemini
+      let currentDelay = 200;
       const activeKeysCount = apiKeys.filter((k) => k.trim() !== "").length;
 
-      if (config.delayMode === "auto") {
+      if (config.engineMode === "unlimited_free") {
+        currentDelay = 120; // No Gemini quota limits
+      } else if (config.delayMode === "auto") {
         const effectiveKeys = activeKeysCount || 1;
-        currentDelay = Math.max(200, Math.ceil(800 / effectiveKeys));
+        currentDelay = Math.max(500, Math.ceil(3500 / effectiveKeys));
       } else if (config.delayMode === "custom") {
         currentDelay = config.customDelay !== undefined ? config.customDelay : 1000;
       } else {
@@ -1255,39 +1559,78 @@ export default function App() {
           : "";
         const singleIssues = detectTranslationIssues(blocks[blockIndex].translatedText, blocks[blockIndex].text);
         
-        const response = await fetch("/api/translate-batch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            blocks: [{
-              index,
-              text: blocks[blockIndex].text,
-              timecode: blocks[blockIndex].timecode,
-              prevContext,
-              nextContext,
-              currentTranslation: blocks[blockIndex].translatedText,
-              issues: singleIssues
-            }],
-            isRepair: true,
-            khmerStyle: styleOverride || config.khmerStyle,
-            apiKey: currentKeyToUse,
-            model: config.model,
-          }),
-        });
+        let response: Response | null = null;
+        let parsed: { isJson: boolean; data: any; text: string } = { isJson: false, data: null, text: "" };
+        let fetchError: any = null;
 
-        let data: any = {};
-        const contentType = response.headers.get("content-type");
-        if (contentType && contentType.includes("application/json")) {
-          data = await response.json();
-        } else {
-          const text = await response.text();
-          throw new Error(`Server returned non-JSON response (${response.status} ${response.statusText}): ${text.substring(0, 100)}`);
+        try {
+          response = await fetch("/api/translate-batch", {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify({
+              blocks: [{
+                index,
+                text: blocks[blockIndex].text,
+                timecode: blocks[blockIndex].timecode,
+                prevContext,
+                nextContext,
+                currentTranslation: blocks[blockIndex].translatedText,
+                issues: singleIssues
+              }],
+              isRepair: true,
+              khmerStyle: styleOverride || config.khmerStyle,
+              apiKey: currentKeyToUse,
+              model: config.model,
+              engineMode: config.engineMode || "auto_hybrid",
+            }),
+          });
+          parsed = await parseApiResponseSafe(response);
+        } catch (netErr: any) {
+          fetchError = netErr;
         }
 
-        if (!response.ok) {
-          const err = new Error(data.error || "Single translate failed.");
-          (err as any).data = data;
-          throw err;
+        let data: any = parsed.isJson ? (parsed.data || {}) : {};
+
+        if (fetchError || !response || !parsed.isJson || !response.ok || !Array.isArray(data.translations)) {
+          if (config.engineMode !== "gemini_only") {
+            if (parsed.isJson || (response && response.status !== 200)) {
+              try {
+                const freeResp = await fetch("/api/translate-unlimited-free", {
+                  method: "POST",
+                  credentials: "include",
+                  headers: { "Content-Type": "application/json", "Accept": "application/json" },
+                  body: JSON.stringify({
+                    blocks: [{ index, text: blocks[blockIndex].text, timecode: blocks[blockIndex].timecode }],
+                    khmerStyle: styleOverride || config.khmerStyle,
+                  }),
+                });
+                const freeParsed = await parseApiResponseSafe(freeResp);
+                if (freeResp.ok && freeParsed.isJson && Array.isArray(freeParsed.data?.translations) && freeParsed.data.translations.length > 0) {
+                  data = freeParsed.data;
+                }
+              } catch (_) {}
+            }
+
+            if (!Array.isArray(data.translations) || data.translations.length === 0) {
+              try {
+                const directTranslations = await translateBatchDirectBrowser([{ index, text: blocks[blockIndex].text }]);
+                if (directTranslations.length > 0) {
+                  data = { translations: directTranslations };
+                }
+              } catch (_) {}
+            }
+          }
+
+          if (!Array.isArray(data.translations) || data.translations.length === 0) {
+            if (fetchError) throw fetchError;
+            if (!parsed.isJson && response) {
+              throw new Error(formatNonJsonServerError(response, parsed.text));
+            }
+            const err = new Error(data.error || "Single translate failed.");
+            (err as any).data = data;
+            throw err;
+          }
         }
 
         const result = data.translations && data.translations.find((t: any) => Number(t.index) === index);
@@ -1340,6 +1683,8 @@ export default function App() {
                             isDeadline ||
                             errorMsg.toLowerCase().includes("non-json response") ||
                             errorMsg.toLowerCase().includes("doctype") ||
+                            errorMsg.toLowerCase().includes("starting up") ||
+                            errorMsg.toLowerCase().includes("unexpected html") ||
                             errorMsg.toLowerCase().includes("failed to fetch") ||
                             errorMsg.toLowerCase().includes("networkerror") ||
                             errorMsg.toLowerCase().includes("timeout");
@@ -1388,7 +1733,8 @@ export default function App() {
       const duration = parseTimecodeToSeconds(targetBlock.timecode);
       const response = await fetch("/api/condense-voice", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
         body: JSON.stringify({
           items: [{
             index: targetBlock.index,
@@ -1403,7 +1749,11 @@ export default function App() {
         })
       });
 
-      const data = await response.json();
+      const parsedCondense = await parseApiResponseSafe(response);
+      if (!parsedCondense.isJson) {
+        throw new Error(formatNonJsonServerError(response, parsedCondense.text));
+      }
+      const data = parsedCondense.data;
       if (!response.ok) {
         throw new Error(data.error || "Failed to shorten line for voice.");
       }
@@ -1476,7 +1826,8 @@ export default function App() {
       try {
         const response = await fetch("/api/condense-voice", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
           body: JSON.stringify({
             items: chunk.map((b) => ({
               index: b.index,
@@ -1491,7 +1842,11 @@ export default function App() {
           })
         });
 
-        const data = await response.json();
+        const parsedCondense = await parseApiResponseSafe(response);
+        if (!parsedCondense.isJson) {
+          throw new Error(formatNonJsonServerError(response, parsedCondense.text));
+        }
+        const data = parsedCondense.data;
         if (!response.ok) {
           throw new Error(data.error || "Batch voice condense failed.");
         }
@@ -2453,13 +2808,15 @@ export default function App() {
             <div>
               <div className="flex justify-between items-center text-[10px] uppercase tracking-widest text-[#888] mb-2">
                 <span>Batch Segment size</span>
-                <span className="text-[#FF9F0A] font-mono">{config.batchSize} blocks</span>
+                <span className="text-[#FF9F0A] font-mono">
+                  {config.batchSize} blocks{config.batchSize >= 110 && config.batchSize <= 140 ? " · Balanced" : config.batchSize > 140 ? " · Max Saver" : ""}
+                </span>
               </div>
               <input
                 type="range"
-                min="5"
-                max="60"
-                step="5"
+                min="20"
+                max="180"
+                step="10"
                 value={config.batchSize}
                 onChange={(e) =>
                   setConfig((prev) => ({ ...prev, batchSize: parseInt(e.target.value, 10) }))
@@ -2467,6 +2824,14 @@ export default function App() {
                 disabled={isTranslating}
                 className="w-full accent-[#FF9F0A] bg-[#222] h-1 rounded-lg appearance-none cursor-pointer"
               />
+              <div className="flex justify-between mt-1 text-[9px] font-mono text-[#555]">
+                <span>20 FAST</span>
+                <span className="text-emerald-400/80">120 BALANCED</span>
+                <span>180 MAX</span>
+              </div>
+              <p className="text-[8px] text-[#555] font-mono mt-1 leading-normal">
+                💡 120 blocks gives the best balance to conserve daily Gemini quota without timeouts. Auto-scales down if a heavy batch needs smaller chunks.
+              </p>
             </div>
 
             {/* Chinese Abbreviation, Name Transliteration & Complete Word Coverage Engine Status */}
@@ -2583,8 +2948,8 @@ export default function App() {
                     className="w-full bg-[#131313] border border-[#222] rounded-lg px-2.5 py-1.5 text-xs text-[#EBEBEB] focus:border-[#FF9F0A] focus:outline-none transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (⚡ High Quota / Recommended)</option>
+                    <option value="gemini-4-hydrogen">Gemini 4 Flash (Hydrogen)</option>
                     <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
-                    <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
                     <option value="gemini-flash-latest">Gemini Flash Latest</option>
                   </select>
                   <p className="text-[8px] text-[#555] font-mono leading-normal">
@@ -2601,13 +2966,13 @@ export default function App() {
               <div className="flex justify-between items-center">
                 <label className="block text-[10px] uppercase tracking-widest text-[#888]">Speed & Refresh Controls</label>
                 <span className="text-[9px] text-[#FF9F0A] font-mono font-semibold">
-                  {config.delayMode === "fast" ? "Turbo Fast (200ms)" : config.delayMode === "auto" ? "Quick Auto (~0.8s)" : "Custom"}
+                  {config.delayMode === "fast" ? "Turbo Fast (200ms)" : config.delayMode === "auto" ? "RPM-Safe Auto" : "Custom"}
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-1 bg-[#131313] p-1 rounded-lg border border-[#222]">
                 {[
                   { mode: "fast", label: "Fast (200ms) ⚡" },
-                  { mode: "auto", label: "Auto (~0.8s)" },
+                  { mode: "auto", label: "Auto (RPM-Safe)" },
                   { mode: "custom", label: "Custom" },
                 ].map((item) => (
                   <button
@@ -2630,7 +2995,7 @@ export default function App() {
                   <div>
                     Calculated Delay:{" "}
                     <strong className="text-emerald-400">
-                      {Math.max(0.4, Math.ceil(1500 / (apiKeys.filter((k) => k.trim() !== "").length || 1)) / 1000).toFixed(1)}s
+                      {(Math.max(400, Math.ceil(2200 / (apiKeys.filter((k) => k.trim() !== "").length || 1))) / 1000).toFixed(1)}s
                     </strong>
                   </div>
                   <div className="text-[8px] text-[#444] leading-relaxed">

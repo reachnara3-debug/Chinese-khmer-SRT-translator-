@@ -1670,6 +1670,45 @@ export function alignKinshipTerms(khmerText: string, sourceChinese: string): str
   // Also clean stray Thai / Lao / Cyrillic if any
   result = result.replace(/[\u0e00-\u0e7f\u0e80-\u0eff\u0400-\u04ff\u0900-\u097f\u1000-\u109f]/g, "");
 
+  // Case E: Discourse Markers: "所以" (so / therefore) & "那好吧" / "那好" (well then / alright then) -> ដូច្នេះ, អញ្ចឹង
+  const hasSuoyi = /所以/.test(sourceChinese) || /\bso\b/i.test(sourceChinese);
+  const hasNahaoba = /(那好吧|那好)/.test(sourceChinese);
+
+  if (hasNahaoba) {
+    // Correct literal calques of "那" as "នោះ" into natural Khmer "អញ្ចឹង" / "ដូច្នេះ"
+    result = result.replace(/នោះល្អហើយ/g, "អញ្ចឹងល្អហើយ");
+    result = result.replace(/នោះល្អណាស់/g, "អញ្ចឹងល្អហើយ");
+    result = result.replace(/នោះល្អ/g, "អញ្ចឹងល្អហើយ");
+    result = result.replace(/នោះមិនអីទេ/g, "អញ្ចឹងមិនអីទេ");
+    result = result.replace(/នោះក៏បាន/g, "អញ្ចឹងក៏បាន");
+    result = result.replace(/ល្អហើយនោះ/g, "អញ្ចឹងល្អហើយ");
+
+    const trimmedSource = sourceChinese.trim();
+    if (/^(那好吧|那好)[.!?，,\s]*$/.test(trimmedSource)) {
+      if (!result || /^(នោះល្អហើយ|នោះល្អ|那好吧|那好|អញ្ចឹង|ល្អហើយ)$/.test(result.trim()) || result.includes("នោះ")) {
+        result = "អញ្ចឹងល្អហើយ";
+      }
+    }
+  }
+
+  if (hasSuoyi) {
+    const trimmedSource = sourceChinese.trim();
+    if (/^所以[.!?，,\s]*$/.test(trimmedSource) || /^so[.!?,\s]*$/i.test(trimmedSource)) {
+      if (!result || /^(ពីព្រោះ|ហេតុនេះ|所以|so)$/i.test(result.trim())) {
+        result = "ដូច្នេះ";
+      }
+    } else if (/^所以呢[?？\s]*$/.test(trimmedSource)) {
+      result = "អញ្ចឹង?";
+    } else if (/^所以说/.test(trimmedSource) && result.includes("និយាយ")) {
+      result = result.replace(/^(ដូច្នេះហើយ|អញ្ចឹងហើយ)?\s*និយាយថា/g, "អញ្ចឹងហើយបានជា");
+    } else {
+      // Fix MT confusing "所以" (so/therefore) with "ពីព្រោះ" (because) at start of sentence
+      if (/^\s*ពីព្រោះ/.test(result) && !/因为|由于/.test(sourceChinese)) {
+        result = result.replace(/^\s*ពីព្រោះ/, "ដូច្នេះ");
+      }
+    }
+  }
+
   return result;
 }
 
@@ -1678,20 +1717,43 @@ export function alignKinshipTerms(khmerText: string, sourceChinese: string): str
  */
 export function checkIsDailyQuotaExceeded(errorMsg: string, errorCode?: any, errorStatus?: any): boolean {
   const msg = (errorMsg || "").toLowerCase();
-  return (
+
+  // Explicit per-day / daily / invalid-key exhaustion indicators
+  const hasExplicitDailyMarker =
     msg.includes("generaterequestsperday") ||
     msg.includes("perdayperproject") ||
-    msg.includes("free_tier_requests") ||
+    msg.includes("requests_per_day") ||
     msg.includes("limit: 500") ||
     msg.includes("limit: 20") ||
+    msg.includes("limit: 250") ||
+    msg.includes("limit: 1500") ||
+    msg.includes("daily quota") ||
+    msg.includes("api_key_invalid") ||
+    msg.includes("invalid api key") ||
+    msg.includes("api key not valid") ||
+    /retry in \d+[hd]/i.test(errorMsg) ||
+    /retrydelay["']?:\s*["']?\d{4,}/i.test(errorMsg);
+
+  if (hasExplicitDailyMarker) return true;
+
+  // Explicit per-minute (RPM / TPM) indicators -> temporary rate limit, NOT daily exhaustion
+  const retrySecMatch = errorMsg.match(/retry in (\d+(?:\.\d+)?)s/i);
+  const hasShortRetryDelay = retrySecMatch ? parseFloat(retrySecMatch[1]) < 120 : false;
+  const isPerMinuteRateLimit =
+    msg.includes("perminute") ||
+    msg.includes("per_minute") ||
+    msg.includes("requestsperminute") ||
+    msg.includes("tokensperminute") ||
+    msg.includes("rate limit per minute") ||
+    (msg.includes("generate_content_free_tier_requests") && hasShortRetryDelay);
+
+  if (isPerMinuteRateLimit) return false;
+
+  return (
     msg.includes("exceeded your current quota") ||
     msg.includes("quota exceeded") ||
-    msg.includes("quotafailure") ||
     msg.includes("billing details") ||
-    msg.includes("resource_exhausted") ||
-    (errorStatus === "RESOURCE_EXHAUSTED" && !msg.includes("rate limit per minute")) ||
-    /retry in \d+[hmd]/i.test(errorMsg) ||
-    /retrydelay["']?:\s*["']?\d{4,}/i.test(errorMsg)
+    (errorStatus === "RESOURCE_EXHAUSTED" && !hasShortRetryDelay)
   );
 }
 

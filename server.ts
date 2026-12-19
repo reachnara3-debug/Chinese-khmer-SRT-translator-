@@ -17,7 +17,10 @@ setGlobalDispatcher(new Agent({
 dotenv.config();
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const portArgIndex = process.argv.indexOf("--port");
+const argPort = portArgIndex !== -1 && process.argv[portArgIndex + 1] ? Number(process.argv[portArgIndex + 1]) : null;
+// Dev server must always bind to port 3000 (nginx proxy runs on 8080)
+const PORT = argPort || (process.env.PORT && process.env.PORT !== "8080" ? Number(process.env.PORT) : 3000);
 
 // Set up JSON parsing with a 10MB limit to support larger SRT batches safely
 app.use(express.json({ limit: "10mb" }));
@@ -60,31 +63,54 @@ function getAiClient(apiKeyOverride?: string) {
   return aiClient;
 }
 
-// Helper to detect daily quota exhaustion (429 RESOURCE_EXHAUSTED / free tier daily limit 500 reached)
+// Helper to detect daily quota exhaustion vs temporary per-minute (RPM) rate limits
 export function checkIsDailyQuotaExceeded(errorMsg: string, errorCode?: any, errorStatus?: any): boolean {
   const msg = (errorMsg || "").toLowerCase();
-  return (
+
+  // Explicit per-day / daily / invalid-key exhaustion indicators
+  const hasExplicitDailyMarker =
     msg.includes("generaterequestsperday") ||
     msg.includes("perdayperproject") ||
-    msg.includes("free_tier_requests") ||
+    msg.includes("requests_per_day") ||
     msg.includes("limit: 500") ||
     msg.includes("limit: 20") ||
+    msg.includes("limit: 250") ||
+    msg.includes("limit: 1500") ||
+    msg.includes("daily quota") ||
+    msg.includes("api_key_invalid") ||
+    msg.includes("invalid api key") ||
+    msg.includes("api key not valid") ||
+    /retry in \d+[hd]/i.test(errorMsg) ||
+    /retrydelay["']?:\s*["']?\d{4,}/i.test(errorMsg);
+
+  if (hasExplicitDailyMarker) return true;
+
+  // Explicit per-minute (RPM / TPM) indicators -> temporary rate limit, NOT daily exhaustion
+  const retrySecMatch = errorMsg.match(/retry in (\d+(?:\.\d+)?)s/i);
+  const hasShortRetryDelay = retrySecMatch ? parseFloat(retrySecMatch[1]) < 120 : false;
+  const isPerMinuteRateLimit =
+    msg.includes("perminute") ||
+    msg.includes("per_minute") ||
+    msg.includes("requestsperminute") ||
+    msg.includes("tokensperminute") ||
+    msg.includes("rate limit per minute") ||
+    (msg.includes("generate_content_free_tier_requests") && hasShortRetryDelay);
+
+  if (isPerMinuteRateLimit) return false;
+
+  return (
     msg.includes("exceeded your current quota") ||
     msg.includes("quota exceeded") ||
-    msg.includes("quotafailure") ||
     msg.includes("billing details") ||
-    msg.includes("resource_exhausted") ||
-    (errorStatus === "RESOURCE_EXHAUSTED" && !msg.includes("rate limit per minute")) ||
-    /retry in \d+[hmd]/i.test(errorMsg) ||
-    /retrydelay["']?:\s*["']?\d{4,}/i.test(errorMsg)
+    (errorStatus === "RESOURCE_EXHAUSTED" && !hasShortRetryDelay)
   );
 }
 
 // Model normalization helper
 const ACTIVE_MODELS_ORDER = [
   "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
   "gemini-2.5-flash",
-  "gemini-3.8-flash",
   "gemini-flash-latest"
 ];
 
@@ -96,8 +122,8 @@ function normalizeModelName(requestedModel?: string): string {
   if (clean === "gemini-3.5-flash-lite" || clean === "gemini-2.5-flash-lite" || clean === "flash-lite") {
     return "gemini-3.1-flash-lite";
   }
-  if (clean === "gemini-3.5-flash" || clean === "gemini-flash") {
-    return "gemini-3.8-flash";
+  if (clean === "gemini-3.8-flash" || clean === "gemini-3.5-flash" || clean === "gemini-flash") {
+    return "gemini-4-hydrogen";
   }
   return clean;
 }
@@ -110,7 +136,7 @@ function getHealthyModel(requestedModel?: string): string {
 async function generateContentWithRetry(
   ai: GoogleGenAI, 
   params: any, 
-  maxModelAttempts = 4,
+  maxModelAttempts = 2,
   triedModels: string[] = [],
   hasCustomApiKey = false
 ): Promise<any> {
@@ -121,7 +147,7 @@ async function generateContentWithRetry(
   }
 
   // Optimize thinking configuration for fast translation
-  if (targetModel.startsWith("gemini-3")) {
+  if (targetModel.startsWith("gemini-3") || targetModel.startsWith("gemini-4")) {
     if (!params.config) params.config = {};
     if (!params.config.thinkingConfig) {
       params.config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
@@ -168,16 +194,23 @@ async function generateContentWithRetry(
                                     errorMsg.toLowerCase().includes("deadline expired") ||
                                     errorMsg.toLowerCase().includes("operation was cancelled");
 
-      // Check if it is a true daily quota exhaustion
+      // Check if it is a true daily quota exhaustion vs temporary per-minute RPM limit
       const isDailyQuotaExceeded = checkIsDailyQuotaExceeded(errorMsg, errorCode, errorStatus);
+      const isTransientRateLimit = !isDailyQuotaExceeded && (errorCode === 429 || errorStatus === "RESOURCE_EXHAUSTED");
 
-      // If it's a transient 503 high-demand spike or 504 deadline, wait briefly and retry on the same model
+      // If it's a transient 503 high-demand spike or 504 deadline, wait briefly and retry
       if ((isUnavailable || isDeadlineOrCancelled) && attempt < maxAttemptsForModel) {
         const jitter = Math.floor(Math.random() * 400);
         const delayMs = (attempt * 1200) + jitter;
         console.warn(`[Gemini Router] Model ${targetModel} attempt ${attempt}/${maxAttemptsForModel} hit ${isUnavailable ? "503 High Demand" : "504 Deadline"}. Retrying in ${delayMs}ms...`);
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;
+      }
+
+      // If it's a temporary per-minute RPM limit, switch to alternate model (or pause briefly if none left)
+      if (isTransientRateLimit) {
+        console.warn(`[Gemini Router] Model ${targetModel} hit per-minute RPM rate limit. Routing or cooling down...`);
+        break;
       }
 
       // If daily quota is exhausted for this specific model, break to allow routing to other available models
@@ -451,7 +484,12 @@ function sanitizeKhmerText(text: string): string {
   cleaned = cleaned.replace(/លើអញ/g, "លើខ្ញុំ");
   cleaned = cleaned.replace(/ជួយអញ/g, "ជួយខ្ញុំ");
   cleaned = cleaned.replace(/អញ់/g, "យើង");
-  cleaned = cleaned.replace(/អញ/g, "ខ្ញុំ");
+  // Only replace standalone pronoun "អញ", NEVER touch compound words like "អញ្ចឹង", "អញ្ជើញ", "អញ្ចេះ", "ស្រឡាញ់", etc.
+  cleaned = cleaned.replace(/(^|[^\u1780-\u17d3])អញ(?![្\u1780-\u17d3])/g, "$1ខ្ញុំ");
+  // Repair any accidental prior damage
+  cleaned = cleaned.replace(/ខ្ញុំ្ចឹង/g, "អញ្ចឹង");
+  cleaned = cleaned.replace(/ខ្ញុំ្ជើញ/g, "អញ្ជើញ");
+  cleaned = cleaned.replace(/ខ្ញុំ្ចេះ/g, "អញ្ចេះ");
 
   // 5. Third-person pronoun guardrails: Block bare "នាង" for third-person pronouns (he/she/him/her/他/她)
   // to prevent male-female confusion and misgendering. Translate to "គាត់" (or "គេ") while preserving
@@ -602,6 +640,45 @@ function alignKinshipTerms(khmerText: string, sourceChinese: string): string {
   if (/[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]/.test(result)) {
     result = result.replace(/អុ?[ـ\s]*[یي]نگ/g, "អ៊ិង").replace(/[ـ\s]*[یي]نگ/g, "យីង");
     result = result.replace(/[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]/g, "");
+  }
+
+  // Case E: Discourse Markers: "所以" (so / therefore) & "那好吧" / "那好" (well then / alright then) -> ដូច្នេះ, អញ្ចឹង
+  const hasSuoyi = /所以/.test(sourceChinese) || /\bso\b/i.test(sourceChinese);
+  const hasNahaoba = /(那好吧|那好)/.test(sourceChinese);
+
+  if (hasNahaoba) {
+    // Correct literal calques of "那" as "នោះ" into natural Khmer "អញ្ចឹង" / "ដូច្នេះ"
+    result = result.replace(/នោះល្អហើយ/g, "អញ្ចឹងល្អហើយ");
+    result = result.replace(/នោះល្អណាស់/g, "អញ្ចឹងល្អហើយ");
+    result = result.replace(/នោះល្អ/g, "អញ្ចឹងល្អហើយ");
+    result = result.replace(/នោះមិនអីទេ/g, "អញ្ចឹងមិនអីទេ");
+    result = result.replace(/នោះក៏បាន/g, "អញ្ចឹងក៏បាន");
+    result = result.replace(/ល្អហើយនោះ/g, "អញ្ចឹងល្អហើយ");
+
+    const trimmedSource = sourceChinese.trim();
+    if (/^(那好吧|那好)[.!?，,\s]*$/.test(trimmedSource)) {
+      if (!result || /^(នោះល្អហើយ|នោះល្អ|那好吧|那好|អញ្ចឹង|ល្អហើយ)$/.test(result.trim()) || result.includes("នោះ")) {
+        result = "អញ្ចឹងល្អហើយ";
+      }
+    }
+  }
+
+  if (hasSuoyi) {
+    const trimmedSource = sourceChinese.trim();
+    if (/^所以[.!?，,\s]*$/.test(trimmedSource) || /^so[.!?,\s]*$/i.test(trimmedSource)) {
+      if (!result || /^(ពីព្រោះ|ហេតុនេះ|所以|so)$/i.test(result.trim())) {
+        result = "ដូច្នេះ";
+      }
+    } else if (/^所以呢[?？\s]*$/.test(trimmedSource)) {
+      result = "អញ្ចឹង?";
+    } else if (/^所以说/.test(trimmedSource) && result.includes("និយាយ")) {
+      result = result.replace(/^(ដូច្នេះហើយ|អញ្ចឹងហើយ)?\s*និយាយថា/g, "អញ្ចឹងហើយបានជា");
+    } else {
+      // Fix MT confusing "所以" (so/therefore) with "ពីព្រោះ" (because) at start of sentence
+      if (/^\s*ពីព្រោះ/.test(result) && !/因为|由于/.test(sourceChinese)) {
+        result = result.replace(/^\s*ពីព្រោះ/, "ដូច្នេះ");
+      }
+    }
   }
 
   return result;
@@ -776,6 +853,8 @@ DISTINCT KHMER VOCABULARY (STRICTLY PROHIBIT LAO/THAI CALQUES & FALSE FRIENDS):
 - "漂亮 / 好看" (beautiful): Translate as "ស្អាត", "ស្រស់ស្អាត" (NEVER "ស្វាយ").
 - "容易 / 简单" (easy): Translate as "ងាយស្រួល", "ស្រួល" (NEVER "ងាយងាយ").
 - "Crocodile / 鳄鱼 / 鱷魚" (crocodile): MUST ALWAYS translate as "ក្រពេី" (e.g. "鳄鱼" -> "ក្រពេី", "一条鳄鱼" -> "ក្រពេីមួយក្បាល", "鳄鱼皮" -> "ស្បែកក្រពេី", "鳄鱼潭" -> "បឹងក្រពេី"). NEVER translate as "ត្រីក្រពើ" (do NOT translate Chinese "鱼" as fish "ត្រី"), NEVER output Thai ("จระเข้"), and NEVER leave untranslated.
+- "所以" (so / therefore / that's why) / English discourse "so": MUST translate into natural Khmer as "ដូច្នេះ" (standard/formal) or "អញ្ចឹង" (colloquial conversational, e.g. "ដូច្នេះ", "អញ្ចឹង", "ដូច្នេះហើយ", "អញ្ចឹងហើយបានជា"). Standalone "所以呢" -> "ដូច្នេះ?", "អញ្ចឹង?", "អញ្ចឹងម៉េចទៀត?". NEVER confuse with "ពីព្រោះ" (because).
+- "那好吧" / "那好" (well then / alright then / okay then / so alright): MUST ALWAYS translate using "អញ្ចឹង" or "ដូច្នេះ" (e.g. "អញ្ចឹងល្អហើយ", "អញ្ចឹងក៏បាន", "ដូច្នេះល្អហើយ", "អញ្ចឹង..."). STRICTLY FORBIDDEN to translate "那" literally as "នោះ" (NEVER output "នោះល្អហើយ" or "នោះមិនអីទេ"). In dialogue subtitles, "那好吧" means "អញ្ចឹងល្អហើយ" or "អញ្ចឹងក៏បាន".
 
 MANDATORY NUMBER & AMOUNT TRANSLATION RULE (MUST TRANSLATE IN KHMER SENTENCE ALPHABET WORDS):
 - When translating amounts, money, quantities, prices, counts, or numbers (e.g. 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100,000, 1,000,000, 一亿, 一千万, 两千万, 5000万, 1000万, 十万, 一万, etc.):
@@ -890,63 +969,87 @@ ${JSON.stringify(failedBlocks, null, 2)}`;
  * Uses robust multiline and single-request translation with fallback providers,
  * full post-processing (kinship terms, Khmer numerals/measures, ellipsis cleaning, and fauna terminology).
  */
+function detectMyMemorySourceLang(text: string): string {
+  if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN";
+  if (/[\uac00-\ud7af]/.test(text)) return "ko";
+  if (/[\u3040-\u30ff]/.test(text)) return "ja";
+  if (/[\u0e00-\u0e7f]/.test(text)) return "th";
+  return "en";
+}
+
+let googleTranslateCooldownUntil = 0;
+
 async function translateSingleTextFree(text: string, targetLang = "km"): Promise<string> {
   if (!text || !text.trim()) return "";
   const trimmed = text.trim();
 
-  // Try 1: Google Translate Chrome Extension Endpoint (dict-chrome-ex) - highly reliable, no bot 429
+  // Fast direct dictionary checks for common standalone discourse particles
+  if (/^所以[.!?，,\s]*$/.test(trimmed) || /^\s*so[.!?,\s]*$/i.test(trimmed)) {
+    return "ដូច្នេះ";
+  }
+  if (/^所以呢[?？\s]*$/.test(trimmed)) {
+    return "អញ្ចឹង?";
+  }
+  if (/^(那好吧|那好)[.!?，,\s]*$/.test(trimmed)) {
+    return "អញ្ចឹងល្អហើយ";
+  }
+  if (/^鳄鱼[.!?，,\s]*$/.test(trimmed) || /^鱷魚[.!?，,\s]*$/.test(trimmed)) {
+    return "ក្រពេី";
+  }
+
+  // Try 1 & 2: Google Translate Endpoints (if not in 429 cooldown)
+  if (Date.now() > googleTranslateCooldownUntil) {
+    for (const client of ["dict-chrome-ex", "tw-ob"]) {
+      try {
+        const url = `https://translate.googleapis.com/translate_a/single?client=${client}&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(trimmed)}`;
+        const resp = await fetch(url, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "*/*"
+          },
+          signal: AbortSignal.timeout(5000)
+        });
+        if (resp.status === 429) {
+          googleTranslateCooldownUntil = Date.now() + 60000;
+          break;
+        }
+        if (resp.ok) {
+          const data: any = await resp.json();
+          if (Array.isArray(data) && Array.isArray(data[0])) {
+            const fullTranslation = data[0].map((part: any) => part[0] || "").join("").trim();
+            if (fullTranslation && fullTranslation !== trimmed) {
+              return fullTranslation;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Try 3: MyMemory Translation API (explicit source language pair, supports zh-CN|km, en|km, etc.)
   try {
-    const url = `https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(trimmed)}`;
-    const resp = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "*/*"
-      },
+    const srcLang = detectMyMemorySourceLang(trimmed);
+    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=${encodeURIComponent(srcLang)}|${encodeURIComponent(targetLang)}`;
+    const mmResp = await fetch(mmUrl, {
+      headers: { "Accept": "application/json" },
       signal: AbortSignal.timeout(6000)
     });
-    if (resp.ok) {
-      const data: any = await resp.json();
-      if (Array.isArray(data) && Array.isArray(data[0])) {
-        const fullTranslation = data[0].map((part: any) => part[0] || "").join("").trim();
-        if (fullTranslation && fullTranslation !== trimmed) {
-          return fullTranslation;
-        }
+    if (mmResp.ok) {
+      const mmData: any = await mmResp.json();
+      const translated = mmData?.responseData?.translatedText;
+      if (
+        mmData?.responseStatus === 200 &&
+        typeof translated === "string" &&
+        translated.trim() &&
+        translated.trim() !== trimmed &&
+        !translated.includes("MYMEMORY WARNING")
+      ) {
+        return translated.trim();
       }
     }
   } catch (_) {}
 
-  // Try 2: Google Translate tw-ob Endpoint
-  try {
-    const url = `https://translate.googleapis.com/translate_a/single?client=tw-ob&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(trimmed)}`;
-    const resp = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "*/*"
-      },
-      signal: AbortSignal.timeout(6000)
-    });
-    if (resp.ok) {
-      const data: any = await resp.json();
-      if (Array.isArray(data) && Array.isArray(data[0])) {
-        const fullTranslation = data[0].map((part: any) => part[0] || "").join("").trim();
-        if (fullTranslation && fullTranslation !== trimmed) {
-          return fullTranslation;
-        }
-      }
-    }
-  } catch (_) {}
-
-  // Try 3: Gemini fallback with server key if available
-  try {
-    const defaultAi = getAiClient();
-    const fallbackResp = await defaultAi.models.generateContent({
-      model: "gemini-3.1-flash-lite",
-      contents: `Translate the following text to natural colloquial Khmer (Cambodian). Output ONLY the final Khmer translation, no explanation:\n\n${trimmed}`
-    });
-    const resultText = fallbackResp.text?.trim();
-    if (resultText) return resultText;
-  } catch (_) {}
-
+  // Free Unlimited Engine must NEVER consume Gemini API quota!
   return trimmed;
 }
 
@@ -967,30 +1070,36 @@ export async function translateWithFreeUnlimitedEngine(
 
     let translatedLines: string[] | null = null;
 
-    // Attempt fast batched translation across newlines
-    for (const client of ["dict-chrome-ex", "tw-ob"]) {
-      try {
-        const combined = chunkTexts.join("\n");
-        const url = `https://translate.googleapis.com/translate_a/single?client=${client}&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(combined)}`;
-        const resp = await fetch(url, {
-          headers: { "User-Agent": "Mozilla/5.0" },
-          signal: AbortSignal.timeout(7000)
-        });
-        if (resp.ok) {
-          const data: any = await resp.json();
-          if (Array.isArray(data) && Array.isArray(data[0])) {
-            const fullTranslation = data[0].map((p: any) => p[0] || "").join("");
-            const parts = fullTranslation.split("\n");
-            if (parts.length === chunk.length) {
-              translatedLines = parts;
-              break;
+    // Attempt fast batched translation across newlines (if Google not in 429 cooldown)
+    if (Date.now() > googleTranslateCooldownUntil) {
+      for (const client of ["dict-chrome-ex", "tw-ob"]) {
+        try {
+          const combined = chunkTexts.join("\n");
+          const url = `https://translate.googleapis.com/translate_a/single?client=${client}&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(combined)}`;
+          const resp = await fetch(url, {
+            headers: { "User-Agent": "Mozilla/5.0" },
+            signal: AbortSignal.timeout(7000)
+          });
+          if (resp.status === 429) {
+            googleTranslateCooldownUntil = Date.now() + 60000;
+            break;
+          }
+          if (resp.ok) {
+            const data: any = await resp.json();
+            if (Array.isArray(data) && Array.isArray(data[0])) {
+              const fullTranslation = data[0].map((p: any) => p[0] || "").join("");
+              const parts = fullTranslation.split("\n");
+              if (parts.length === chunk.length && parts.some((p: string, idx: number) => p.trim() !== chunkTexts[idx])) {
+                translatedLines = parts;
+                break;
+              }
             }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
     }
 
-    // Fallback: translate line-by-line if batched translation didn't match line count
+    // Fallback: translate line-by-line (MyMemory + multi-model Gemini fallback)
     if (!translatedLines || translatedLines.length !== chunk.length) {
       translatedLines = await Promise.all(
         chunkTexts.map((txt) => translateSingleTextFree(txt, targetLang))
@@ -1057,14 +1166,19 @@ app.post("/api/translate-batch", async (req, res) => {
 
   // Direct Free Unlimited Engine execution (No API key, zero quota limits)
   if (engineMode === "unlimited_free") {
-    console.log(`[Free Unlimited Engine] Translating batch of ${rawBlocksInput.length} cues without quota limits...`);
-    const freeTranslations = await translateWithFreeUnlimitedEngine(rawBlocksInput, "km", khmerStyle);
-    return res.json({
-      translations: freeTranslations,
-      usedModel: "Free Unlimited Engine (100% Free / No Quota)",
-      usedEngine: "unlimited_free",
-      isUnlimited: true
-    });
+    try {
+      console.log(`[Free Unlimited Engine] Translating batch of ${rawBlocksInput.length} cues without quota limits...`);
+      const freeTranslations = await translateWithFreeUnlimitedEngine(rawBlocksInput, "km", khmerStyle);
+      return res.json({
+        translations: freeTranslations,
+        usedModel: "Free Unlimited Engine (100% Free / No Quota)",
+        usedEngine: "unlimited_free",
+        isUnlimited: true
+      });
+    } catch (freeErr: any) {
+      console.error("[Free Unlimited Engine Error]:", freeErr?.message || freeErr);
+      return res.status(500).json({ error: freeErr?.message || "Free Unlimited Engine failed." });
+    }
   }
 
   try {
@@ -1092,13 +1206,15 @@ app.post("/api/translate-batch", async (req, res) => {
           };
         })
       : rawBlocksInput.map((b: any, i: number, arr: any[]) => {
-          const prevText = b.prevContext || (i > 0 ? arr[i - 1].text : "");
-          const nextText = b.nextContext || (i < arr.length - 1 ? arr[i + 1].text : "");
+          const rawPrev = (b.prevContext || (i > 0 ? arr[i - 1].text : "") || "").trim();
+          const rawNext = (b.nextContext || (i < arr.length - 1 ? arr[i + 1].text : "") || "").trim();
+          const prevText = rawPrev.length > 40 ? rawPrev.slice(-40) : rawPrev;
+          const nextText = rawNext.length > 40 ? rawNext.slice(0, 40) : rawNext;
           // Compact block with lightweight context only when needed for split phrases
           return {
             index: b.index,
             text: b.text || "",
-            ...(prevText || nextText ? { context: `prev: "${prevText}" | next: "${nextText}"` } : {})
+            ...(prevText || nextText ? { context: `${prevText} | ${nextText}` } : {})
           };
         });
 
@@ -1164,6 +1280,8 @@ DISTINCT KHMER VOCABULARY (STRICTLY PROHIBIT LAO/THAI CALQUES & FALSE FRIENDS):
 - "担心 / 挂念" (worry): Translate as "បារម្ភ", "ព្រួយបារម្ភ", or "ព្រួយចិត្ត" (NEVER "កាំងវ៉ុល" / "ហួង").
 - "漂亮 / 好看" (beautiful): Translate as "ស្អាត", "ស្រស់ស្អាត" (NEVER "ស្វាយ").
 - "容易 / 简单" (easy): Translate as "ងាយស្រួល", "ស្រួល" (NEVER "ងាយងាយ").
+- "所以" (so / therefore / that's why) / English discourse "so": MUST translate into natural Khmer as "ដូច្នេះ" (standard/formal) or "អញ្ចឹង" (colloquial conversational, e.g. "ដូច្នេះ", "អញ្ចឹង", "ដូច្នេះហើយ", "អញ្ចឹងហើយបានជា"). Standalone "所以呢" -> "ដូច្នេះ?", "អញ្ចឹង?", "អញ្ចឹងម៉េចទៀត?". NEVER confuse with "ពីព្រោះ" (because).
+- "那好吧" / "那好" (well then / alright then / okay then / so alright): MUST ALWAYS translate using "អញ្ចឹង" or "ដូច្នេះ" (e.g. "អញ្ចឹងល្អហើយ", "អញ្ចឹងក៏បាន", "ដូច្នេះល្អហើយ", "អញ្ចឹង..."). STRICTLY FORBIDDEN to translate "那" literally as "នោះ" (NEVER output "នោះល្អហើយ" or "នោះមិនអីទេ"). In dialogue subtitles, "那好吧" means "អញ្ចឹងល្អហើយ" or "អញ្ចឹងក៏បាន".
 
 MANDATORY NUMBER & AMOUNT TRANSLATION RULE (MUST TRANSLATE IN KHMER SENTENCE ALPHABET WORDS):
 - When translating amounts, money, quantities, prices, counts, or numbers (e.g. 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100,000, 1,000,000, 一亿, 一千万, 两千万, 5000万, 1000万, 十万, 一万, etc.):
@@ -1285,12 +1403,12 @@ Your highest priority is to output 100% clean, complete Khmer translation for ev
     if (isRepair) {
       promptText = `REPAIR REQUEST: Please fix and complete the translations for the following Chinese subtitle blocks using dialogue context. Ensure every output 'translatedText' is 100% clean Khmer.
 Input Blocks to Repair:
-${JSON.stringify(processedBlocks, null, 2)}`;
+${JSON.stringify(processedBlocks)}`;
     } else {
       promptText = `Translate the following Chinese subtitle blocks into Khmer. 
-Each block contains 'dialogueContext' to help resolve split phrases, Chinese abbreviations, and character names.
+Each block contains 'context' to help resolve split phrases, Chinese abbreviations, and character names.
 Input Blocks:
-${JSON.stringify(processedBlocks, null, 2)}`;
+${JSON.stringify(processedBlocks)}`;
     }
 
     const queryParams = {
@@ -1316,6 +1434,7 @@ ${JSON.stringify(processedBlocks, null, 2)}`;
             required: ["index", "translatedText"],
           },
         },
+        maxOutputTokens: 16384,
         temperature: 0.2,
       },
     };
@@ -1344,56 +1463,70 @@ ${JSON.stringify(processedBlocks, null, 2)}`;
     const missingBlocks = blocks.filter((b: any) => !receivedIndexes.has(Number(b.index)));
 
     if (missingBlocks.length > 0) {
-      console.log(`[Backend Fallback] Found ${missingBlocks.length} missing blocks in response. Running second-pass translate...`);
-      try {
-        const fallbackEnriched = missingBlocks.map((b: any) => {
-          const duration = calculateDurationInSeconds(b.timecode);
-          const recommendedWords = Math.max(2, Math.round(duration * 2.8));
-          return {
-            index: b.index,
-            text: b.text,
-            timecode: b.timecode || "",
-            durationSeconds: duration,
-            maxKhmerWordsRecommended: recommendedWords
-          };
-        });
+      if (engineMode !== "gemini_only") {
+        // Fill omitted blocks via Free Unlimited Engine instead of burning extra Gemini quota
+        try {
+          const recoveredFree = await translateWithFreeUnlimitedEngine(missingBlocks, "km", khmerStyle);
+          recoveredFree.forEach((t: any) => {
+            if (t && t.index !== undefined) {
+              translations.push({
+                index: Number(t.index),
+                translatedText: t.translatedText || ""
+              });
+            }
+          });
+        } catch (_) {}
+      } else if (missingBlocks.length >= 3 || isRepair) {
+        console.log(`[Backend Fallback] Found ${missingBlocks.length} missing blocks in response. Running second-pass translate...`);
+        try {
+          const fallbackEnriched = missingBlocks.map((b: any) => {
+            const duration = calculateDurationInSeconds(b.timecode);
+            const recommendedWords = Math.max(2, Math.round(duration * 2.8));
+            return {
+              index: b.index,
+              text: b.text,
+              timecode: b.timecode || "",
+              durationSeconds: duration,
+              maxKhmerWordsRecommended: recommendedWords
+            };
+          });
 
-        const fallbackPromptText = `Translate the following specific subtitle blocks into Khmer. These were previously missed or omitted, so please ensure they are translated accurately.
+          const fallbackPromptText = `Translate the following specific subtitle blocks into Khmer. These were previously missed or omitted, so please ensure they are translated accurately.
 Input Blocks:
 ${JSON.stringify(fallbackEnriched, null, 2)}`;
 
-        const fallbackParams = {
-          model: queryParams.model || model,
-          contents: fallbackPromptText,
-          config: {
-            systemInstruction: queryParams.config.systemInstruction,
-            responseMimeType: "application/json",
-            responseSchema: queryParams.config.responseSchema,
-            temperature: 0.1,
-          }
-        };
-
-        const fallbackResponse = await generateContentWithRetry(ai, fallbackParams, 2, [], hasUserApiKey);
-        const fallbackResponseText = fallbackResponse.text;
-        if (fallbackResponseText) {
-          const fallbackParsed = safeParseJsonArray(fallbackResponseText);
-          fallbackParsed.forEach((t: any) => {
-            if (t && t.index !== undefined) {
-              const idx = Number(t.index);
-              const origBlock = blocks.find((b: any) => Number(b.index) === idx);
-              const origText = origBlock ? (origBlock.text || "") : "";
-              let txt = sanitizeKhmerText(t.translatedText || "");
-              txt = alignKinshipTerms(txt, origText);
-              translations.push({
-                index: idx,
-                translatedText: txt
-              });
-              console.log(`[Backend Fallback] Successfully recovered block ${idx}`);
+          const fallbackParams = {
+            model: queryParams.model || model,
+            contents: fallbackPromptText,
+            config: {
+              systemInstruction: queryParams.config.systemInstruction,
+              responseMimeType: "application/json",
+              responseSchema: queryParams.config.responseSchema,
+              temperature: 0.1,
             }
-          });
+          };
+
+          const fallbackResponse = await generateContentWithRetry(ai, fallbackParams, 1, [], hasUserApiKey);
+          const fallbackResponseText = fallbackResponse.text;
+          if (fallbackResponseText) {
+            const fallbackParsed = safeParseJsonArray(fallbackResponseText);
+            fallbackParsed.forEach((t: any) => {
+              if (t && t.index !== undefined) {
+                const idx = Number(t.index);
+                const origBlock = blocks.find((b: any) => Number(b.index) === idx);
+                const origText = origBlock ? (origBlock.text || "") : "";
+                let txt = sanitizeKhmerText(t.translatedText || "");
+                txt = alignKinshipTerms(txt, origText);
+                translations.push({
+                  index: idx,
+                  translatedText: txt
+                });
+              }
+            });
+          }
+        } catch (fallbackError) {
+          console.warn("[Backend Fallback] Non-fatal recovery fallback issue:", (fallbackError as any)?.message || fallbackError);
         }
-      } catch (fallbackError) {
-        console.warn("[Backend Fallback] Non-fatal recovery fallback issue:", (fallbackError as any)?.message || fallbackError);
       }
     }
 
@@ -1401,7 +1534,6 @@ ${JSON.stringify(fallbackEnriched, null, 2)}`;
     blocks.forEach((b: any) => {
       const idx = Number(b.index);
       if (!finalReceivedIndexes.has(idx)) {
-        console.log(`[Backend Fallback Safety Net] Block ${idx} is still missing. Adding best-effort empty translation.`);
         translations.push({
           index: idx,
           translatedText: ""
@@ -1442,67 +1574,69 @@ ${JSON.stringify(fallbackEnriched, null, 2)}`;
       return hasThai || hasChinese || hasLao || hasArabic || hasMyanmar || hasForeign || hasJp || hasKr || isEmpty || isIdentical || (origHadChinese && !hasKhmer && !hasLatin);
     });
     
-    // Only trigger secondary AI healing if isRepair was explicitly requested OR if more than 40% of the batch failed
-    const shouldRunAiHeal = isRepair || (failedTranslationBlocks.length >= Math.max(3, Math.ceil(blocks.length * 0.4)));
-    if (failedTranslationBlocks.length > 0 && shouldRunAiHeal) {
-      console.log(`[Backend Auto-Heal] Found ${failedTranslationBlocks.length} blocks with issues (Thai, Chinese Hanzi, foreign scripts, or empty). Healing with context...`);
-      const failedBlocksToHeal = failedTranslationBlocks.map((t: any) => {
-        const idxInBlocks = (blocks || []).findIndex((b: any) => Number(b.index) === Number(t.index));
-        const originalBlock = idxInBlocks >= 0 ? blocks[idxInBlocks] : null;
-        
-        const prevText = idxInBlocks > 0 ? blocks.slice(Math.max(0, idxInBlocks - 2), idxInBlocks).map((b: any) => b.text).join(" / ") : "";
-        const nextText = idxInBlocks >= 0 && idxInBlocks < blocks.length - 1 ? blocks.slice(idxInBlocks + 1, Math.min(blocks.length, idxInBlocks + 3)).map((b: any) => b.text).join(" / ") : "";
-        
-        const issues: string[] = [];
-        const txt = t.translatedText || "";
-        if (thaiRegex.test(txt)) issues.push("Contains Thai script");
-        if (chineseRegex.test(txt)) issues.push("Contains leftover Chinese Hanzi characters");
-        if (laoRegex.test(txt)) issues.push("Contains Lao script");
-        if (arabicRegex.test(txt)) issues.push("Contains Arabic/Persian script (العربية / فارسی)");
-        if (myanmarRegex.test(txt)) issues.push("Contains Myanmar/Burmese script (ခរុ...)");
-        if (foreignRegex.test(txt)) issues.push("Contains foreign script (Cyrillic/Devanagari)");
-        if (japaneseRegex.test(txt)) issues.push("Contains Japanese script");
-        if (koreanRegex.test(txt)) issues.push("Contains Korean script");
-        if (txt.trim() === "") issues.push("Empty translation / Missed block");
-        if (originalBlock && chineseRegex.test(originalBlock.text) && txt.trim() === originalBlock.text.trim()) issues.push("Untranslated: identical to source Chinese");
-        if (originalBlock && chineseRegex.test(originalBlock.text) && !khmerRegex.test(txt)) issues.push("Lacks Khmer characters");
-
-        return {
-          index: t.index,
-          originalChineseText: originalBlock ? originalBlock.text : "",
-          dialogueContext: `[Preceding: "${prevText}"] -> [Target Line: "${originalBlock ? originalBlock.text : ""}"] -> [Following: "${nextText}"]`,
-          currentIncorrectTranslation: t.translatedText,
-          issues
-        };
-      });
-
-      try {
-        const healedMap = await healTranslationsWithAI(
-          ai,
-          queryParams.model || model,
-          failedBlocksToHeal,
-          effectiveStyleDescription,
-          cleanUserApiKey
-        );
-
-        translations = translations.map((t: any) => {
-          if (healedMap[t.index] !== undefined && healedMap[t.index].trim() !== "") {
-            const origBlock = blocks.find((b: any) => Number(b.index) === Number(t.index));
-            const origText = origBlock ? (origBlock.text || "") : "";
-            let healedText = sanitizeKhmerText(healedMap[t.index]);
-            healedText = alignKinshipTerms(healedText, origText);
-            if (thaiRegex.test(healedText)) {
-              healedText = healedText.replace(/[\u0e00-\u0e7f]/g, "");
-            }
-            return {
-              index: t.index,
-              translatedText: healedText
-            };
+    // Heal broken blocks without wasting extra Gemini calls during normal batching
+    if (failedTranslationBlocks.length > 0) {
+      if (engineMode !== "gemini_only") {
+        try {
+          const blocksToHealFree = failedTranslationBlocks
+            .map((t: any) => (blocks || []).find((b: any) => Number(b.index) === Number(t.index)))
+            .filter(Boolean);
+          if (blocksToHealFree.length > 0) {
+            const freeHealed = await translateWithFreeUnlimitedEngine(blocksToHealFree, "km", khmerStyle);
+            const freeMap = new Map<number, string>();
+            freeHealed.forEach((h: any) => {
+              if (h?.translatedText && khmerRegex.test(h.translatedText)) {
+                freeMap.set(Number(h.index), h.translatedText);
+              }
+            });
+            translations = translations.map((t: any) => {
+              const replacement = freeMap.get(Number(t.index));
+              return replacement ? { index: t.index, translatedText: replacement } : t;
+            });
           }
-          return t;
+        } catch (_) {}
+      } else if (isRepair) {
+        const failedBlocksToHeal = failedTranslationBlocks.map((t: any) => {
+          const idxInBlocks = (blocks || []).findIndex((b: any) => Number(b.index) === Number(t.index));
+          const originalBlock = idxInBlocks >= 0 ? blocks[idxInBlocks] : null;
+          const prevText = idxInBlocks > 0 ? blocks.slice(Math.max(0, idxInBlocks - 2), idxInBlocks).map((b: any) => b.text).join(" / ") : "";
+          const nextText = idxInBlocks >= 0 && idxInBlocks < blocks.length - 1 ? blocks.slice(idxInBlocks + 1, Math.min(blocks.length, idxInBlocks + 3)).map((b: any) => b.text).join(" / ") : "";
+          return {
+            index: t.index,
+            originalChineseText: originalBlock ? originalBlock.text : "",
+            dialogueContext: `[Preceding: "${prevText}"] -> [Target Line: "${originalBlock ? originalBlock.text : ""}"] -> [Following: "${nextText}"]`,
+            currentIncorrectTranslation: t.translatedText,
+          };
         });
-      } catch (healError) {
-        console.warn("[Backend Auto-Heal] Non-fatal heal issue:", (healError as any)?.message || healError);
+
+        try {
+          const healedMap = await healTranslationsWithAI(
+            ai,
+            queryParams.model || model,
+            failedBlocksToHeal,
+            effectiveStyleDescription,
+            cleanUserApiKey
+          );
+
+          translations = translations.map((t: any) => {
+            if (healedMap[t.index] !== undefined && healedMap[t.index].trim() !== "") {
+              const origBlock = blocks.find((b: any) => Number(b.index) === Number(t.index));
+              const origText = origBlock ? (origBlock.text || "") : "";
+              let healedText = sanitizeKhmerText(healedMap[t.index]);
+              healedText = alignKinshipTerms(healedText, origText);
+              if (thaiRegex.test(healedText)) {
+                healedText = healedText.replace(/[\u0e00-\u0e7f]/g, "");
+              }
+              return {
+                index: t.index,
+                translatedText: healedText
+              };
+            }
+            return t;
+          });
+        } catch (healError) {
+          console.warn("[Backend Auto-Heal] Non-fatal heal issue:", (healError as any)?.message || healError);
+        }
       }
     }
 
@@ -1690,7 +1824,7 @@ ABSOLUTE MANDATES:
       }
     };
 
-    if (chosenModel.startsWith("gemini-3")) {
+    if (chosenModel.startsWith("gemini-3") || chosenModel.startsWith("gemini-4")) {
       queryParams.config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     } else if (chosenModel.startsWith("gemini-2.5")) {
       queryParams.config.thinkingConfig = { thinkingBudget: 0 };
@@ -2340,10 +2474,19 @@ async function startServer() {
     res.status(404).json({ error: `API route ${req.method} ${req.originalUrl} not found.` });
   });
 
+  // Ensure any Express error on /api/* (e.g. body parser 413/400) returns JSON instead of HTML
+  app.use("/api/*", (err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = err?.status || err?.statusCode || 500;
+    return res.status(status).json({
+      error: err?.message || "Internal API error",
+      code: status
+    });
+  });
+
   const distPath = path.join(process.cwd(), "dist");
   const indexPath = path.join(distPath, "index.html");
   const hasBuiltDist = fs.existsSync(indexPath);
-  const isDevMode = process.env.NODE_ENV === "development";
+  const isDevMode = process.env.NODE_ENV !== "production";
 
   // When deployed to production (Cloud Run, Docker container, or whenever dist has been built):
   // serve pre-built static bundle to ensure fast startup (<200ms) and avoid spinning up Vite dev server.
@@ -2353,17 +2496,26 @@ async function startServer() {
       res.sendFile(indexPath);
     });
   } else {
-    // Mount Vite in middleware mode for local development
-    const vite = await createViteServer({
+    // Mount Vite in middleware mode for local development without blocking initial port binding
+    const vitePromise = createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
       },
       appType: "spa",
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   }
 
+  // Bind port 3000 immediately so health probes never hit connection refused during Vite initialization
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server is running on http://0.0.0.0:${PORT}`);
   });
